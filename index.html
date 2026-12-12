@@ -18,6 +18,11 @@
 <div id="map"></div>
 <div id="draw"></div>
 
+<select id="road-source" aria-label="Teejoonte allikas">
+  <option value="own">Oma trajektoorid</option>
+  <option value="register">Teeregister</option>
+</select>
+
 <div id="side">
   <button id="b-draw" title="Uus trajektoor">✒️</button>
   <button id="b-photos" title="Pildid">🖼️</button>
@@ -26,6 +31,7 @@
   <button id="b-drive" title="Google Drive">☁️</button>
   <button id="b-layer" title="Satelliit / kaart">🛰️</button>
   <button id="b-locate" title="Minu asukoht">📍</button>
+  <button id="b-settings" title="Seaded ja eksport">⚙️</button>
 </div>
 
 <button id="shutter" title="Tee pilt">📷</button>
@@ -58,6 +64,9 @@
 
 <script src="vendor/leaflet.js"></script>
 <script src="config.js"></script>
+<script src="geo.js"></script>
+<script src="roads.js"></script>
+<script src="zip.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

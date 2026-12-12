@@ -1,6 +1,7 @@
-const CACHE = "photomap-v1";
+const CACHE = "photomap-v2";
 const SHELL = [
   "./", "./index.html", "./style.css", "./app.js", "./config.js",
+  "./geo.js", "./roads.js", "./zip.js",
   "./manifest.webmanifest", "./vendor/leaflet.js", "./vendor/leaflet.css",
   "./icons/icon-180.png", "./icons/icon-192.png", "./icons/icon-512.png",
 ];
@@ -17,7 +18,7 @@ self.addEventListener("activate", e => {
 });
 
 // Rakenduse failid: võrk esmalt (et uuendused jõuaksid kohale), vahemälu varuks.
-// Kõik muu (kaardiplaadid, Google API) läheb otse võrku.
+// Kaardiplaadid, WFS-päringud ja Google API lähevad otse võrku.
 self.addEventListener("fetch", e => {
   const url = new URL(e.request.url);
   if (e.request.method !== "GET" || url.origin !== location.origin) return;

@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="et">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="PhotoMap">
+<meta name="theme-color" content="#111111">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icons/icon-180.png">
+<link rel="stylesheet" href="vendor/leaflet.css">
+<link rel="stylesheet" href="style.css">
+<title>PhotoMap</title>
+</head>
+<body>
+<div id="map"></div>
+<div id="draw"></div>
+
+<div id="side">
+  <button id="b-draw" title="Uus trajektoor">✒️</button>
+  <button id="b-photos" title="Pildid">🖼️</button>
+  <button id="b-trajs" title="Trajektoorid">〰️</button>
+  <button id="b-colors" title="Värvikoodid">🎨</button>
+  <button id="b-drive" title="Google Drive">☁️</button>
+  <button id="b-layer" title="Satelliit / kaart">🛰️</button>
+  <button id="b-locate" title="Minu asukoht">📍</button>
+</div>
+
+<button id="shutter" title="Tee pilt">📷</button>
+
+<div id="drawbar" hidden>
+  <div id="drawhint">Puuduta = sõlm · lohista = Bezier käepidemed</div>
+  <div class="row">
+    <button id="d-pan">✋ Liiguta kaarti</button>
+    <button id="d-undo">↩︎ Tagasi</button>
+    <button id="d-done">✓ Valmis</button>
+    <button id="d-cancel">✕ Katkesta</button>
+  </div>
+</div>
+
+<div id="sheet" hidden>
+  <div class="sheet-head"><b id="sheet-title"></b><button id="sheet-close">Sulge</button></div>
+  <div id="sheet-body"></div>
+</div>
+
+<div id="splash" hidden>
+  <div class="card">
+    <h1>PhotoMap</h1>
+    <p>Rakendus vajab asukohta, kompassi ja kaamerat. Vajuta nuppu ja luba küsitavad load.</p>
+    <button id="splash-go">Alusta</button>
+  </div>
+</div>
+
+<div id="toast"></div>
+<input id="file" type="file" accept="image/*" capture="environment" hidden>
+
+<script src="vendor/leaflet.js"></script>
+<script src="config.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

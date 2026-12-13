@@ -761,19 +761,26 @@ $("#b-settings").onclick = openSettings;
 let accessToken = null, tokenExp = 0, tokenClient = null, pending = null;
 const clientId = () => (localStorage.getItem("gClientId") || (window.CONFIG && CONFIG.googleClientId) || "").trim();
 
+let gisLoading = null;
 function loadGis() {
-  return new Promise((res, rej) => {
-    if (window.google && google.accounts && google.accounts.oauth2) return res();
+  if (window.google && google.accounts && google.accounts.oauth2) return Promise.resolve();
+  if (gisLoading) return gisLoading;
+  gisLoading = new Promise((res, rej) => {
     const s = document.createElement("script");
     s.src = "https://accounts.google.com/gsi/client"; s.async = true;
-    s.onload = res; s.onerror = () => rej(new Error("Google skripti ei saanud laadida (kas oled võrgus?)"));
+    s.onload = res;
+    s.onerror = () => { gisLoading = null; rej(new Error("Google skripti ei saanud laadida (kas oled võrgus?)")); };
     document.head.appendChild(s);
   });
+  return gisLoading;
 }
-async function getToken(interactive = true) {
-  if (accessToken && Date.now() < tokenExp - 60000) return accessToken;
-  if (!clientId()) throw new Error("Sisesta Google Client ID");
-  await loadGis();
+function gisReady() { return !!(window.google && google.accounts && google.accounts.oauth2); }
+// Ei tohi olla async: iOS Safari lubab Google'i sisselogimisakna ainult otse puudutuse käigus,
+// seega requestAccessToken peab käivituma samas sünkroonses hoos kui nupuvajutus.
+function getToken(interactive = true) {
+  if (accessToken && Date.now() < tokenExp - 60000) return Promise.resolve(accessToken);
+  if (!clientId()) return Promise.reject(new Error("Sisesta Google Client ID"));
+  if (!gisReady()) return loadGis().then(() => getToken(interactive));
   if (!tokenClient) {
     tokenClient = google.accounts.oauth2.initTokenClient({
       client_id: clientId(), scope: SCOPE,
@@ -783,7 +790,10 @@ async function getToken(interactive = true) {
         localStorage.setItem("gSignedIn", "1");
         pending && pending.resolve(accessToken);
       },
-      error_callback: e => pending && pending.reject(new Error(e.message || e.type || "Sisselogimine katkestati")),
+      error_callback: e => pending && pending.reject(new Error(
+        e.type === "popup_failed_to_open" ? "Sisselogimisakent ei saanud avada: lubage Safaris hüpikaknad sellele saidile ja vajutage uuesti"
+        : e.type === "popup_closed" ? "Sisselogimine katkestati"
+        : (e.message || e.type || "Sisselogimine katkestati"))),
     });
   }
   return new Promise((resolve, reject) => {
@@ -843,6 +853,7 @@ async function driveUpload(name, json) {
 }
 
 async function openDrive() {
+  loadGis().catch(() => {});                   // laadi Google'i skript ette
   const body = showSheet("Google Drive", `
     <h3>Google Client ID (Web application)</h3>
     <input type="text" id="gid" placeholder="123-abc.apps.googleusercontent.com" value="${esc(clientId())}" autocapitalize="off" autocorrect="off">
@@ -880,14 +891,17 @@ async function openDrive() {
   body.querySelector("#dsave").onclick = async () => {
     try {
       gid.onchange();
+      const tokenReady = getToken();           // enne mis tahes ootamist, et puudutuse luba säiliks
+      tokenReady.catch(() => {});
       stat("Salvestan…");
       const json = await exportJson();
+      await tokenReady;
       await driveUpload(session.name || "Sessioon", json);
       stat("Salvestatud (" + (json.length / 1048576).toFixed(1) + " MB).");
       refresh();
     } catch (e) { stat(e.message); }
   };
-  if (clientId() && localStorage.getItem("gSignedIn")) refresh();
+  if (clientId() && accessToken && Date.now() < tokenExp - 60000) refresh();
   else body.querySelector("#dlist").textContent = "Vajuta 'Värskenda nimekirja', et Google'isse sisse logida.";
 }
 

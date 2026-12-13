@@ -1,4 +1,4 @@
-const CACHE = "photomap-v2";
+const CACHE = "photomap-v3";
 const SHELL = [
   "./", "./index.html", "./style.css", "./app.js", "./config.js",
   "./geo.js", "./roads.js", "./zip.js",

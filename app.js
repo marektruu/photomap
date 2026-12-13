@@ -16,9 +16,16 @@ const fmtM = m => (m >= 1000 ? (m / 1000).toFixed(2) + " km" : m.toFixed(1) + " 
 const DB = (() => {
   let dbp;
   const open = () => dbp || (dbp = new Promise((res, rej) => {
-    const r = indexedDB.open("photomap", 1);
-    r.onupgradeneeded = () => { r.result.createObjectStore("meta"); r.result.createObjectStore("img"); };
-    r.onsuccess = () => res(r.result);
+    const r = indexedDB.open("photomap", 2);
+    r.onupgradeneeded = () => {
+      for (const name of ["meta", "img", "original", "roads"]) {
+        if (!r.result.objectStoreNames.contains(name)) r.result.createObjectStore(name);
+      }
+    };
+    r.onsuccess = () => {
+      r.result.onversionchange = () => { r.result.close(); dbp = null; };
+      res(r.result);
+    };
     r.onerror = () => rej(r.error);
   }));
   const tx = async (store, mode, fn) => {
@@ -27,14 +34,30 @@ const DB = (() => {
       const t = db.transaction(store, mode);
       const req = fn(t.objectStore(store));
       t.oncomplete = () => res(req && req.result);
-      t.onerror = () => rej(t.error);
+      t.onabort = () => rej(t.error || new Error("Hoidla toiming katkestati"));
+    });
+  };
+  const editPhoto = async edit => {
+    const db = await open();
+    return new Promise((res, rej) => {
+      const t = db.transaction(["img", "original"], "readwrite");
+      t.oncomplete = res;
+      t.onabort = () => rej(t.error || new Error("Pildi toiming katkestati"));
+      edit(t.objectStore("img"), t.objectStore("original"));
     });
   };
   return {
     get: (s, k) => tx(s, "readonly", o => o.get(k)),
     put: (s, k, v) => tx(s, "readwrite", o => o.put(v, k)),
-    del: (s, k) => tx(s, "readwrite", o => o.delete(k)),
     clear: s => tx(s, "readwrite", o => o.clear()),
+    putPhoto: (id, blob, original) => editPhoto((images, originals) => {
+      images.put(blob, id);
+      if (original) originals.put(original, id);
+    }),
+    deletePhoto: id => editPhoto((images, originals) => {
+      images.delete(id);
+      originals.delete(id);
+    }),
   };
 })();
 
@@ -53,6 +76,8 @@ let saveT;
 const save = () => { clearTimeout(saveT); saveT = setTimeout(() => DB.put("meta", "session", session), 300); };
 const photoById = id => session.photos.find(p => p.id === id);
 const colorOf = p => session.colorCodes.find(c => c.id === p.colorID);
+const keepOriginals = () => localStorage.getItem("keepOriginals") === "1";
+let roadSource = localStorage.getItem("roadSource") === "register" ? "register" : "own";
 
 /* ---------- Geomeetria ---------- */
 const handleIn = n => ({ lat: 2 * n.anchor.lat - n.handleOut.lat, lon: 2 * n.anchor.lon - n.handleOut.lon });
@@ -81,9 +106,9 @@ function trajLength(t) {
   for (let i = 0; i < s.length - 1; i++) { const d = planar(s[i + 1], s[i]); L += Math.hypot(d[0], d[1]); }
   return L;
 }
-function metricsFor(photo) {
+function metricsFor(photo, trajectories = session.trajectories) {
   let best = null;
-  for (const t of session.trajectories) {
+  for (const t of trajectories) {
     if (t.nodes.length < 2) continue;
     const pts = samples(t.nodes).map(c => planar(c, photo.coord));   // foto = (0,0)
     let cum = 0;
@@ -112,6 +137,108 @@ const photoLayer = L.layerGroup().addTo(map);
 const trajLayer = L.layerGroup().addTo(map);
 const draftLayer = L.layerGroup().addTo(map);
 let meMarker = null, meAcc = null;
+
+const ROAD_CREDIT = "Teeregister (Transpordiamet)";
+const ROAD_OFFLINE = "Teejooni pole saadaval (puudub ühendus)";
+const registerLayer = L.layerGroup();
+const registerLines = new Map();
+const roadCache = PhotoMapRoads.create(DB);
+const registerVisible = () => roadSource === "register" && map.getZoom() >= PhotoMapRoads.MIN_ZOOM;
+const roadLabel = road => [road.number, road.name].filter(value => value != null && value !== "").join(" · ") || "Teeosa";
+let viewRequest, roadTimer;
+let lastMoveEnd = 0;
+let mapMoving = false;
+
+function drawRegister(roads) {
+  const visible = new Set(roads.map(road => road.key));
+  for (const [key, line] of registerLines) {
+    if (!visible.has(key)) {
+      registerLayer.removeLayer(line);
+      registerLines.delete(key);
+    }
+  }
+  for (const road of roads) {
+    if (registerLines.has(road.key)) continue;
+    const line = L.polyline(road.coordinates.map(([lon, lat]) => [lat, lon]), {
+      color: "#ffcb44", weight: 2, opacity: 0.9,
+    }).bindPopup(esc(roadLabel(road)));
+    registerLines.set(road.key, line.addTo(registerLayer));
+  }
+}
+
+function cancelRegisterView() {
+  clearTimeout(roadTimer);
+  viewRequest?.abort();
+}
+
+async function loadRegisterView() {
+  const controller = new AbortController();
+  viewRequest = controller;
+  const b = map.getBounds();
+  const tiles = PhotoMapRoads.tilesFor(b.getSouth(), b.getWest(), b.getNorth(), b.getEast());
+  const cached = await Promise.all(tiles.map(tile => roadCache.cached(tile)));
+  if (controller.signal.aborted) return;
+  drawRegister(PhotoMapRoads.unique(cached));
+  const results = await Promise.all(tiles.map(tile => roadCache.request(tile, controller.signal)));
+  if (controller.signal.aborted) return;
+  drawRegister(PhotoMapRoads.unique(results));
+  if (results.some(result => result.failed)) {
+    toast(results.some(result => result.roads?.length) ? "Osa Teeregistri ruute jäi laadimata" : ROAD_OFFLINE);
+  }
+}
+
+function scheduleRegisterView() {
+  cancelRegisterView();
+  if (registerVisible()) {
+    if (!map.hasLayer(registerLayer)) registerLayer.addTo(map);
+    roadTimer = setTimeout(loadRegisterView, 850);
+  } else {
+    registerLayer.remove();
+    drawRegister([]);
+  }
+}
+
+map.on("movestart zoomstart", () => { mapMoving = true; cancelRegisterView(); });
+map.on("moveend", () => {
+  mapMoving = false;
+  lastMoveEnd = Date.now();
+  scheduleRegisterView();
+});
+
+function selectRoadSource() {
+  $("#road-source").value = roadSource;
+  if (roadSource === "register") {
+    trajLayer.remove();
+    map.attributionControl.addAttribution(ROAD_CREDIT);
+  } else {
+    trajLayer.addTo(map);
+    map.attributionControl.removeAttribution(ROAD_CREDIT);
+  }
+  scheduleRegisterView();
+}
+$("#road-source").onchange = e => {
+  roadSource = e.target.value;
+  localStorage.setItem("roadSource", roadSource);
+  selectRoadSource();
+};
+
+async function registerMetrics(photo, signal) {
+  const tiles = PhotoMapRoads.tilesNear(photo.coord);
+  const cached = await Promise.all(tiles.map(tile => roadCache.cached(tile)));
+  const hit = PhotoMapGeo.nearestRoad(photo.coord, PhotoMapRoads.unique(cached));
+  if (!signal || signal.aborted) return { hit };
+  if (hit && cached.every(record => record && Date.now() - record.saved < PhotoMapRoads.TTL)) return { hit };
+  if (!registerVisible()) return { hit, zoom: true };
+  while (!signal.aborted && registerVisible() && (mapMoving || Date.now() - lastMoveEnd < 850)) {
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  if (signal.aborted || !registerVisible()) return { hit, zoom: true };
+  const results = await Promise.all(tiles.map(tile => roadCache.request(tile, signal)));
+  return {
+    hit: PhotoMapGeo.nearestRoad(photo.coord, PhotoMapRoads.unique(results)),
+    failed: results.some(result => result.failed),
+  };
+}
 
 function markerHtml(p) {
   const c = colorOf(p), col = c ? c.hex : "#ffffff";
@@ -184,11 +311,12 @@ $("#shutter").onclick = () => {
 $("#file").onchange = async e => {
   const f = e.target.files[0];
   if (!f || !snap) return;
+  const captured = snap, preserve = keepOriginals();
   try {
-    const { blob, thumb } = await processImage(f);
-    const p = { id: uid(), coord: { lat: snap.lat, lon: snap.lon }, heading: snap.heading == null ? null : Math.round(snap.heading),
-      date: new Date().toISOString(), comment: "", colorID: null };
-    await DB.put("img", p.id, blob);
+    const { blob, thumb, sizes } = await processImage(f);
+    const p = { id: uid(), coord: { lat: captured.lat, lon: captured.lon }, heading: captured.heading == null ? null : Math.round(captured.heading),
+      date: new Date().toISOString(), comment: "", colorID: null, sizes };
+    await DB.putPhoto(p.id, blob, preserve ? f : null);
     thumbs.set(p.id, thumb);
     session.photos.push(p);
     save(); renderPhotos();
@@ -204,18 +332,31 @@ function loadImg(blob) {
     img.src = url;
   });
 }
-function scaled(img, maxSide, q) {
+function scaled(img, maxSide) {
   const s = Math.min(1, maxSide / Math.max(img.naturalWidth, img.naturalHeight));
   const c = document.createElement("canvas");
-  c.width = Math.round(img.naturalWidth * s); c.height = Math.round(img.naturalHeight * s);
+  c.width = Math.max(1, Math.round(img.naturalWidth * s)); c.height = Math.max(1, Math.round(img.naturalHeight * s));
   c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
   return c;
 }
 async function processImage(file) {
   const img = await loadImg(file);   // brauser rakendab EXIF-orientatsiooni
-  const big = scaled(img, MAX_SIDE);
-  const blob = await new Promise(r => big.toBlob(r, "image/jpeg", JPEG_Q));
-  return { blob, thumb: scaled(img, 120).toDataURL("image/jpeg", 0.7) };
+  const { blob, width, height } = await jpeg(img, MAX_SIDE);
+  return {
+    blob, thumb: scaled(img, 120).toDataURL("image/jpeg", 0.7),
+    sizes: { saved: [width, height], original: [img.naturalWidth, img.naturalHeight] },
+  };
+}
+async function jpeg(img, maxSide) {
+  const canvas = scaled(img, maxSide);
+  try {
+    return await new Promise((res, rej) => canvas.toBlob(
+      blob => blob ? res({ blob, width: canvas.width, height: canvas.height })
+        : rej(new Error("JPEG-i loomine ebaõnnestus")), "image/jpeg", JPEG_Q,
+    ));
+  } finally {
+    canvas.width = canvas.height = 1;
+  }
 }
 async function makeThumb(blob) { return scaled(await loadImg(blob), 120).toDataURL("image/jpeg", 0.7); }
 
@@ -297,12 +438,34 @@ function closeSheet() {
 }
 $("#sheet-close").onclick = closeSheet;
 
+function metricsHtml(m) {
+  return m ? `<div class="kv"><span>Lähim</span><span>${esc(m.name)}</span></div>
+      <div class="kv"><span>Kaugus trajektoorist</span><span>${fmtM(m.distance)}</span></div>
+      <div class="kv"><span>Kaugus trajektoori algusest</span><span>${fmtM(m.along)}</span></div>`
+    : `<div class="muted">Trajektoore pole (vähemalt 2 sõlme).</div>`;
+}
+
+function roadMetricsHtml({ hit, failed, zoom }) {
+  if (!hit) {
+    const message = failed ? ROAD_OFFLINE : zoom
+      ? "Teejoonte laadimiseks suurenda kaarti suumitasemeni 13."
+      : "Pildi lähedal pole Teeregistri teejooni.";
+    return `<div class="muted">${message}</div>`;
+  }
+  const address = hit.roadMetres == null ? "–" : "ligikaudu " + (hit.roadMetres / 1000).toFixed(3) + " km";
+  return `<div class="kv"><span>Lähim tee</span><span>${esc(roadLabel(hit))}</span></div>
+    <div class="kv"><span>Kaugus teejoonest</span><span>${hit.distance.toFixed(1)} m</span></div>
+    <div class="kv"><span>Teekilomeeter</span><span>${address}</span></div>`;
+}
+
 async function openPhoto(id) {
   const p = photoById(id);
   if (!p) return;
   const blob = await DB.get("img", id);
   const url = blob ? URL.createObjectURL(blob) : "";
-  const m = metricsFor(p), cur = colorOf(p);
+  const register = roadSource === "register";
+  const controller = new AbortController();
+  const cur = colorOf(p);
   const body = showSheet("Pilt", `
     ${url ? `<img class="full" src="${url}">` : ""}
     <h3>Kommentaar</h3>
@@ -313,17 +476,28 @@ async function openPhoto(id) {
       ${session.colorCodes.map(c => `<button class="chip ${c.id === p.colorID ? "sel" : ""}" data-c="${c.id}" style="background:${c.hex}"></button>`).join("")}
     </div>
     <div class="muted">${cur ? esc(cur.name || "(nimetu)") : ""}</div>
-    <h3>Trajektoor</h3>
-    ${m ? `<div class="kv"><span>Lähim</span><span>${esc(m.name)}</span></div>
-           <div class="kv"><span>Kaugus trajektoorist</span><span>${fmtM(m.distance)}</span></div>
-           <div class="kv"><span>Kaugus trajektoori algusest</span><span>${fmtM(m.along)}</span></div>`
-        : `<div class="muted">Trajektoore pole (vähemalt 2 sõlme).</div>`}
+    <h3>${register ? "Teeregister" : "Trajektoor"}</h3>
+    <div id="photo-metrics" aria-live="polite">${register ? "Otsin lähimat teejoont…" : metricsHtml(metricsFor(p))}</div>
     <h3>Info</h3>
     <div class="kv"><span>Aeg</span><span>${new Date(p.date).toLocaleString("et-EE")}</span></div>
     <div class="kv"><span>Koordinaadid</span><span>${p.coord.lat.toFixed(6)}, ${p.coord.lon.toFixed(6)}</span></div>
     <div class="kv"><span>Suund (°, 0 = põhi)</span><span><input id="ph" type="number" min="0" max="359" style="width:90px" value="${p.heading ?? ""}" placeholder="–"></span></div>
     <button class="btn danger" id="pdel">Kustuta pilt</button>
-  `, () => url && URL.revokeObjectURL(url));
+  `, () => {
+    controller.abort();
+    if (url) URL.revokeObjectURL(url);
+  });
+
+  if (register) {
+    const box = body.querySelector("#photo-metrics");
+    registerMetrics(p, controller.signal).then(result => {
+      if (controller.signal.aborted) return;
+      box.innerHTML = roadMetricsHtml(result);
+      if (result.failed && result.hit) toast("Osa Teeregistri ruute jäi laadimata");
+    }).catch(() => {
+      if (!controller.signal.aborted) box.textContent = ROAD_OFFLINE;
+    });
+  }
 
   body.querySelector("#pc").oninput = e => { p.comment = e.target.value; save(); };
   body.querySelector("#ph").onchange = e => {
@@ -336,15 +510,18 @@ async function openPhoto(id) {
   });
   body.querySelector("#pdel").onclick = async () => {
     if (!confirm("Kustutada pilt?")) return;
-    session.photos = session.photos.filter(x => x.id !== id);
-    thumbs.delete(id); await DB.del("img", id); save(); renderPhotos(); closeSheet();
+    try {
+      await DB.deletePhoto(id);
+      session.photos = session.photos.filter(x => x.id !== id);
+      thumbs.delete(id); save(); renderPhotos(); closeSheet();
+    } catch (e) { toast("Pildi kustutamine: " + e.message); }
   };
 }
 
 function openPhotos() {
   const list = [...session.photos].sort((a, b) => b.date.localeCompare(a.date));
   const body = showSheet("Pildid", list.length ? list.map(p => {
-    const m = metricsFor(p), c = colorOf(p);
+    const m = roadSource === "own" ? metricsFor(p) : null, c = colorOf(p);
     return `<div class="item" data-id="${p.id}"><img src="${thumbs.get(p.id) || ""}"><div>
       ${c ? `<span class="dot" style="background:${c.hex}"></span>${esc(c.name)}` : ""}
       <div>${esc(p.comment) || '<span class="muted">(kommentaarita)</span>'}</div>
@@ -393,6 +570,192 @@ $("#b-photos").onclick = openPhotos;
 $("#b-trajs").onclick = openTrajs;
 $("#b-colors").onclick = openColors;
 $("#b-drive").onclick = openDrive;
+
+/* ---------- Seaded ja eksport ---------- */
+const ZIP_WARNING_BYTES = 300 * 1024 * 1024;
+const mb = bytes => (bytes / (1024 * 1024)).toFixed(1) + " MB";
+const jsonBlob = value => new Blob([JSON.stringify(value, null, 2)], { type: "application/json" });
+const filenamePart = value => encodeURIComponent(String(value)).replace(/%/g, "_");
+
+function download(blob, name) {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = name;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 30000);
+}
+
+function originalExtension(blob) {
+  const byType = {
+    "image/jpeg": "jpg", "image/png": "png", "image/heic": "heic", "image/heif": "heif",
+    "image/webp": "webp", "image/tiff": "tif", "image/avif": "avif", "image/gif": "gif",
+    "image/bmp": "bmp", "image/svg+xml": "svg",
+  };
+  return byType[blob.type] || blob.name?.match(/\.([a-z0-9]{1,10})$/i)?.[1]?.toLowerCase() || "bin";
+}
+
+function trajectoryGeoJson(trajectories) {
+  return {
+    type: "FeatureCollection",
+    features: trajectories.map(trajectory => {
+      const points = samples(trajectory.nodes).map(({ lat, lon }) => [lon, lat]);
+      return {
+        type: "Feature", id: trajectory.id, properties: { nimi: trajectory.name },
+        geometry: points.length > 1 ? { type: "LineString", coordinates: points }
+          : points.length === 1 ? { type: "Point", coordinates: points[0] } : null,
+      };
+    }),
+  };
+}
+
+async function buildZip(mode, signal, status) {
+  const { photos, colorCodes, trajectories } = JSON.parse(JSON.stringify(session));
+  const source = roadSource;
+  const useOriginals = mode === "web" || keepOriginals();
+  const entries = [];
+  let bytes = 0;
+  let missing = 0;
+  for (const photo of photos) {
+    if (signal.aborted) return;
+    const original = useOriginals ? await DB.get("original", photo.id) : null;
+    const blob = original || await DB.get("img", photo.id);
+    if (!blob) { missing++; continue; }
+    entries.push({ photo, kind: original ? "original" : "saved" });
+    bytes += blob.size;
+  }
+  if (signal.aborted) return;
+  if (bytes > ZIP_WARNING_BYTES && !confirm(`Fotode maht on umbes ${mb(bytes)}. Kas jätkata ZIP-i loomist?`)) return;
+
+  const zip = new PhotoMapZip.Writer();
+  const data = [];
+  const paths = new Set();
+  let originals = 0, saved = 0;
+  for (const { photo, kind } of entries) {
+    if (signal.aborted) return;
+    status(`Koostan ZIP-i · ${data.length + 1}/${entries.length}`);
+    const input = await DB.get(kind === "original" ? "original" : "img", photo.id);
+    if (!input) { missing++; continue; }
+    let blob = input;
+    let dimensions = photo.sizes?.[kind];
+    if (mode === "web") {
+      const image = await loadImg(input);
+      const result = await jpeg(image, 2048);
+      blob = result.blob;
+      dimensions = [result.width, result.height];
+    } else if (kind === "original") originals++;
+    else saved++;
+
+    const extension = mode === "full" && kind === "original" ? originalExtension(input) : "jpg";
+    const stem = `photos/${filenamePart(photo.date)}_${filenamePart(photo.id)}`;
+    let path = stem + "." + extension;
+    for (let suffix = 2; paths.has(path); suffix++) path = stem + "-" + suffix + "." + extension;
+    paths.add(path);
+    await zip.add(path, blob, new Date(photo.date));
+
+    const color = colorCodes.find(item => item.id === photo.colorID);
+    const metrics = source === "register" ? (await registerMetrics(photo)).hit : metricsFor(photo, trajectories);
+    const record = {
+      fail: path, aeg: photo.date, lat: photo.coord.lat, lon: photo.coord.lon,
+      suund: photo.heading ?? null, kommentaar: photo.comment ?? "", värvikood: color ? { nimi: color.name, hex: color.hex } : null,
+      suurus: {
+        liik: mode === "web" ? "veebisuurus" : kind === "original" ? "originaal" : "salvestatud",
+        baite: blob.size,
+        ...(dimensions ? { laius: dimensions[0], kõrgus: dimensions[1] } : {}),
+      },
+    };
+    if (metrics) {
+      record.kaugus_m = metrics.distance;
+      if (source === "register") {
+        record.tee = {
+          number: metrics.number ?? null, nimi: metrics.name ?? null,
+          ligikaudne_teekilomeeter: metrics.roadMetres == null ? null : metrics.roadMetres / 1000,
+        };
+      } else {
+        record.trajektoor = { nimi: metrics.name, kaugus_algusest_m: metrics.along };
+      }
+    }
+    data.push(record);
+  }
+
+  if (signal.aborted) return;
+  await zip.add("andmed.json", jsonBlob({ versioon: 1, allikas: source === "register" ? "Teeregister" : "Oma trajektoorid", fotod: data }));
+  await zip.add("trajektoorid.geojson", jsonBlob(trajectoryGeoJson(trajectories)));
+  const summary = mode === "web" ? `${data.length} fotot veebisuuruses`
+    : `${originals} fotot originaalina, ${saved} salvestatud suuruses (kuni 1600 px)`;
+  return { blob: zip.finish(), summary: summary + (missing ? `. ${missing} foto fail puudus` : "") };
+}
+
+function openZip() {
+  const controller = new AbortController();
+  const body = showSheet("Ekspordi ZIP", `
+    <p class="muted">Täissuurus kasutab olemasolevaid originaale, kui originaalide säilitamine on sisse lülitatud.
+      Muul juhul kasutab see salvestatud pilte (kuni 1600 px).
+      Veebisuurus salvestab kuni 2048 px JPEG-id kvaliteediga 80%.</p>
+    <button class="btn" id="zip-full">Täissuurus</button>
+    <button class="btn sec" id="zip-web">Veebisuurus</button>
+    <p id="zip-status" class="muted" role="status"></p>
+    <button class="btn" id="zip-save" hidden>Salvesta ZIP</button>
+  `, () => controller.abort());
+  const full = body.querySelector("#zip-full"), web = body.querySelector("#zip-web");
+  const saveButton = body.querySelector("#zip-save");
+  const status = message => { body.querySelector("#zip-status").textContent = message; };
+  async function prepare(mode) {
+    full.disabled = web.disabled = true;
+    saveButton.hidden = true;
+    saveButton.onclick = null;
+    status("Hindan ZIP-i mahtu…");
+    try {
+      const result = await buildZip(mode, controller.signal, status);
+      if (controller.signal.aborted) return;
+      if (!result) { status("Eksport katkestati."); return; }
+      const { blob, summary } = result;
+      const name = `photomap-${new Date().toISOString().slice(0, 10)}.zip`;
+      const sizeNote = blob.size > ZIP_WARNING_BYTES ? " Suur fail võib salvestamisel võtta kauem aega." : "";
+      status(`${summary}. ZIP ${mb(blob.size)}.${sizeNote}`);
+      saveButton.hidden = false;
+      saveButton.onclick = async () => {
+        saveButton.disabled = true;
+        try {
+          const file = new File([blob], name, { type: blob.type });
+          if (navigator.share && navigator.canShare?.({ files: [file] })) {
+            try { await navigator.share({ files: [file] }); }
+            catch (e) { if (e.name !== "AbortError") download(blob, name); }
+          } else download(blob, name);
+        } finally { saveButton.disabled = false; }
+      };
+    } catch (e) {
+      if (!controller.signal.aborted) status("ZIP-i loomine ebaõnnestus. " + e.message);
+    } finally { full.disabled = web.disabled = false; }
+  }
+  full.onclick = () => prepare("full");
+  web.onclick = () => prepare("web");
+}
+
+function openSettings() {
+  const body = showSheet("Seaded ja eksport", `
+    <label class="setting"><input type="checkbox" id="keep-originals" ${keepOriginals() ? "checked" : ""}>
+      Säilita originaalid uutele piltidele</label>
+    <p id="storage-usage" class="muted" role="status"></p>
+    <button class="btn sec" id="export-json">Ekspordi JSON</button>
+    <button class="btn" id="export-zip">Ekspordi ZIP</button>
+  `);
+  body.querySelector("#keep-originals").onchange = e => localStorage.setItem("keepOriginals", e.target.checked ? "1" : "0");
+  body.querySelector("#export-json").onclick = async () => {
+    try { download(new Blob([await exportJson()], { type: "application/json" }), "photomap.json"); }
+    catch (e) { toast("JSON-i eksport: " + e.message); }
+  };
+  body.querySelector("#export-zip").onclick = openZip;
+  const usage = body.querySelector("#storage-usage");
+  navigator.storage?.estimate?.().then(estimate => {
+    if (!Number.isFinite(estimate.usage)) return;
+    usage.textContent = "Hoidla hinnanguline kasutus " + mb(estimate.usage)
+      + (Number.isFinite(estimate.quota) ? " / " + mb(estimate.quota) : "");
+  }).catch(() => {});
+}
+$("#b-settings").onclick = openSettings;
 
 /* ---------- Google Drive ---------- */
 let accessToken = null, tokenExp = 0, tokenClient = null, pending = null;
@@ -537,6 +900,7 @@ function toast(msg) {
 
 /* ---------- Käivitus ---------- */
 async function init() {
+  selectRoadSource();
   try {
     const saved = await DB.get("meta", "session");
     if (saved) session = saved;

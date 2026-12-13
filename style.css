@@ -17,7 +17,12 @@ button { font: inherit; border: 0; cursor: pointer; }
   display: flex; flex-direction: column; gap: 8px; }
 #side button { width: 46px; height: 46px; border-radius: 50%; font-size: 22px;
   background: rgba(255,255,255,.88); box-shadow: 0 1px 6px rgba(0,0,0,.35); backdrop-filter: blur(8px); }
-body.drawing #side, body.drawing #shutter { display: none; }
+body.drawing #side, body.drawing #shutter, body.drawing #road-source { display: none; }
+
+#road-source { position: fixed; z-index: 1000; left: 10px; top: calc(env(safe-area-inset-top) + 10px);
+  max-width: calc(100vw - 76px); min-height: 44px; padding: 8px 12px; font: inherit;
+  color: var(--fg); background: var(--bg); border: 1px solid var(--line); border-radius: 12px;
+  box-shadow: 0 1px 6px rgba(0,0,0,.35); }
 
 #shutter { position: fixed; z-index: 1000; left: 50%; transform: translateX(-50%);
   bottom: calc(env(safe-area-inset-bottom) + 22px); width: 76px; height: 76px; border-radius: 50%;
@@ -54,6 +59,9 @@ textarea { min-height: 80px; resize: vertical; }
 .btn { display: block; width: 100%; padding: 12px; border-radius: 12px; background: var(--accent); color: #fff; margin: 8px 0; }
 .btn.danger { background: #ff3b30; }
 .btn.sec { background: var(--card); color: var(--fg); }
+.btn[hidden] { display: none; }
+.btn:disabled { opacity: .6; cursor: default; }
+.setting { display: flex; align-items: center; gap: 8px; min-height: 44px; }
 .chips { display: flex; gap: 12px; overflow-x: auto; padding: 8px 4px; }
 .chip { flex: none; width: 36px; height: 36px; border-radius: 50%; border: 1px solid var(--line);
   display: grid; place-items: center; color: var(--muted); background: transparent; padding: 0; }
